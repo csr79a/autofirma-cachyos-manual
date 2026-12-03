@@ -93,7 +93,7 @@ apply_local_patch() {
 }
 
 log "1. Instalando JDK 17, Maven y herramientas necesarias"
-sudo pacman -S --needed --noconfirm jdk17-openjdk maven git curl patch xdg-utils nss openssl
+sudo pacman -S --needed --noconfirm jdk17-openjdk maven git curl patch xdg-utils nss openssl desktop-file-utils
 
 if [[ ! -d /usr/lib/jvm/java-17-openjdk ]]; then
     echo "ERROR: no se encuentra /usr/lib/jvm/java-17-openjdk después de instalar JDK 17." >&2
@@ -135,10 +135,24 @@ sudo install -Dm644 "$TMP_DIR/autofirma.js" /usr/lib/firefox/defaults/pref/autof
 sudo install -Dm644 "$JAR_PATH" /usr/share/java/autofirma/autofirma.jar
 sudo install -Dm644 "$TMP_DIR/autofirma.svg" /usr/share/pixmaps/autofirma.svg
 sudo install -Dm644 "$TMP_DIR/autofirma.desktop" /usr/share/applications/autofirma.desktop
+# La instalación manual no dispara el hook de pacman: regenerar mimeinfo.cache.
+# Sin esto, GIO/xdg-desktop-portal (Brave/Chromium en GNOME) no ven AutoFirma.
+sudo update-desktop-database /usr/share/applications
 
 log "7. Registrando el protocolo afirma://"
 xdg-mime default autofirma.desktop x-scheme-handler/afirma
 printf 'Protocolo registrado: %s\n' "$(xdg-mime query default x-scheme-handler/afirma)"
+if command -v gio >/dev/null 2>&1; then
+    # Se mira la sección de aplicaciones registradas, no la línea de 'predeterminada',
+    # que sale aunque la caché esté rota.
+    if LC_ALL=C gio mime x-scheme-handler/afirma 2>/dev/null \
+        | sed -n '/^Registered applications:/,/^Recommended applications:/p' \
+        | grep -q 'autofirma.desktop'; then
+        echo "GIO reconoce autofirma.desktop como manejador de afirma://"
+    else
+        echo "AVISO: GIO no lista autofirma.desktop como manejador de afirma://" >&2
+    fi
+fi
 
 if command -v flatpak >/dev/null 2>&1 && flatpak list --app --columns=application 2>/dev/null | grep -Fxq 'org.mozilla.firefox'; then
     echo "AVISO: se detectó Firefox Flatpak (org.mozilla.firefox)."
@@ -147,7 +161,7 @@ if command -v flatpak >/dev/null 2>&1 && flatpak list --app --columns=applicatio
 fi
 
 log "8. Comprobando el almacén NSS"
-if [[ -d "$NSS_DIR" ]]; then
+if [[ -f "$NSS_DIR/cert9.db" ]]; then
     echo "El almacén NSS ya existe en $NSS_DIR."
     echo "NO se recrea, NO se borra y NO se modifica."
     if ! certutil -L -d "sql:$NSS_DIR" >/dev/null 2>&1; then
@@ -156,6 +170,9 @@ if [[ -d "$NSS_DIR" ]]; then
     else
         echo "Almacén NSS existente: válido y preservado."
     fi
+elif [[ -d "$NSS_DIR" && -n "$(ls -A "$NSS_DIR" 2>/dev/null)" ]]; then
+    echo "AVISO: $NSS_DIR existe, no está vacío y no contiene cert9.db."
+    echo "NO se modifica. Revísalo manualmente (¿formato antiguo cert8.db?)."
 else
     log "Creando un almacén NSS nuevo (vacío, sin contraseña)"
     mkdir -p "$NSS_DIR"
