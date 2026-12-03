@@ -87,10 +87,8 @@ def nss_fingerprint(db, nickname):
 
 def pkcs12_info(path, password):
     base = ["openssl", "pkcs12", "-in", str(path), "-clcerts", "-nokeys", "-passin", "stdin"]
-    attempts = [base]
-    if have("openssl"):
-        attempts.append(["openssl", "pkcs12", "-legacy", "-in", str(path),
-                         "-clcerts", "-nokeys", "-passin", "stdin"])
+    attempts = [base, ["openssl", "pkcs12", "-legacy", "-in", str(path),
+                       "-clcerts", "-nokeys", "-passin", "stdin"]]
     for command in attempts:
         p = subprocess.run(command, input=password, text=True, capture_output=True)
         if p.returncode:
@@ -117,6 +115,7 @@ def firefox_profiles():
         Path(xdg) / "mozilla" / "firefox",
         Path.home() / ".mozilla" / "firefox",
         Path.home() / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        Path.home() / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
     ]
     result = []
     for base in bases:
@@ -147,18 +146,19 @@ def trust_root_in_db(db, cert_path):
     if existing and existing == fp:
         return True, f"{db}: AutoFirma ROOT ya está instalado."
     if existing:
-        p = run_capture([
-            "certutil", "-M", "-d", f"sql:{db}", "-n", nickname, "-t", "C,,"
-        ])
+        # Huella distinta: el AutoFirma ROOT guardado es antiguo (la CA se
+        # regeneró). Se elimina solo ese nickname y se importa el actual.
+        p = run_capture(["certutil", "-D", "-d", f"sql:{db}", "-n", nickname])
         if p.returncode:
-            return False, f"{db}: no se pudo actualizar la confianza: {p.stderr.strip()}"
-        return True, f"{db}: confianza actualizada."
+            return False, f"{db}: no se pudo eliminar el AutoFirma ROOT antiguo: {p.stderr.strip()}"
     p = run_capture([
         "certutil", "-A", "-d", f"sql:{db}", "-n", nickname,
         "-t", "C,,", "-i", str(cert_path)
     ])
     if p.returncode:
         return False, f"{db}: no se pudo importar AutoFirma ROOT: {p.stderr.strip()}"
+    if existing:
+        return True, f"{db}: AutoFirma ROOT antiguo sustituido por el actual (confianza C,,)."
     return True, f"{db}: AutoFirma ROOT importado con confianza C,,."
 
 
@@ -204,7 +204,6 @@ class PtyRunner:
         if not done:
             return False
         code = os.waitstatus_to_exitcode(status)
-        pid = self.pid
         self.pid = None
         self._finish(code)
         return True
@@ -417,7 +416,16 @@ class App(QWidget):
         if not have("certutil"):
             QMessageBox.critical(self, "Falta NSS", "Instala el paquete nss: sudo pacman -S nss")
             return
-        if not NSS_DIR.exists():
+        has_db = (NSS_DIR / "cert9.db").exists()
+        non_empty = NSS_DIR.is_dir() and any(NSS_DIR.iterdir())
+        if has_db:
+            self.write(f"NSS ya existe: {NSS_DIR}")
+            self.write("No se recrea, no se borra y no se modifica.")
+        elif non_empty:
+            self.write(f"ADVERTENCIA: {NSS_DIR} existe, no está vacío y no contiene cert9.db.")
+            self.write("No se modifica. Revísalo manualmente (¿formato antiguo cert8.db?).")
+            return
+        else:
             NSS_DIR.mkdir(parents=True, exist_ok=True)
             p = run_capture(["certutil", "-N", "-d", f"sql:{NSS_DIR}", "--empty-password"])
             if p.returncode:
@@ -425,11 +433,6 @@ class App(QWidget):
                 return
             os.chmod(NSS_DIR, 0o700)
             self.write(f"NSS creado: {NSS_DIR} (contraseña vacía)")
-        else:
-            self.write(f"NSS ya existe: {NSS_DIR}")
-            self.write("No se recrea, no se borra y no se modifica.")
-        if not (NSS_DIR / "cert9.db").exists():
-            self.write("ADVERTENCIA: no se encuentra cert9.db en el almacén.")
         rc, out, err = nss_certificates(NSS_DIR)
         if rc == 0:
             self.write(out.strip() or "NSS válido y actualmente vacío.")
@@ -438,9 +441,9 @@ class App(QWidget):
             self.write(err.strip())
 
     def import_cert(self):
-        if not NSS_DIR.exists():
+        if not (NSS_DIR / "cert9.db").exists():
             self.nss_check()
-        if not NSS_DIR.exists():
+        if not (NSS_DIR / "cert9.db").exists():
             return
         last_dir = self.settings.value("certificateDirectory", str(Path.home()))
         path, _ = QFileDialog.getOpenFileName(
@@ -537,6 +540,24 @@ class App(QWidget):
         self.write(f"CA local: {'EXISTE' if root_cert() else 'NO EXISTE (arranca AutoFirma primero)'}")
         p = run_capture(["xdg-mime", "query", "default", "x-scheme-handler/afirma"])
         self.write("afirma://: " + (p.stdout.strip() or "no registrado"))
+        if not have("gio"):
+            self.write("GIO: gio no disponible, no se puede comprobar")
+        else:
+            q = subprocess.run(["gio", "mime", "x-scheme-handler/afirma"], text=True,
+                               capture_output=True, env={**os.environ, "LC_ALL": "C"})
+            registered = q.stdout.split("Registered applications:", 1)[-1] \
+                if "Registered applications:" in q.stdout else ""
+            if "autofirma.desktop" in registered.split("Recommended applications:")[0]:
+                self.write("GIO (portal/Brave): OK, autofirma.desktop registrado")
+            else:
+                self.write("GIO (portal/Brave): FALLO, autofirma.desktop no está registrado.")
+                self.write("  Solución: sudo update-desktop-database /usr/share/applications")
+        try:
+            cache = Path("/usr/share/applications/mimeinfo.cache").read_text(errors="replace")
+            self.write("mimeinfo.cache: " + ("contiene afirma" if "x-scheme-handler/afirma" in cache
+                                              else "NO contiene afirma"))
+        except OSError:
+            self.write("mimeinfo.cache: no legible")
 
     def update_note(self):
         self.write("\n=== Actualizar AutoFirma ===")
